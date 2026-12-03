@@ -4,6 +4,23 @@ All notable changes to `gpusw` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`gpusw.warp`: a warp-cooperative local-alignment kernel for long sequences** (reads vs genome
+  windows). The default kernel scores one pair per CUDA thread with two query-length DP rows in
+  local memory, which caps queries near 6 kb and is memory-bound on long pairs (17.6 GCUPS on
+  nanopore reads). `gpusw.warp` gives each pair a whole warp: lanes hold `K` query columns in
+  registers, reference rows stream as an anti-diagonal wavefront with the left cell passed by
+  `__shfl_up_sync`, long queries run as strips handing off through a per-warp buffer, and
+  persistent warps take pairs longest-first. No length cap.
+- Returns, besides the local score, the matches and gap-compressed columns along the optimal path
+  (identity = minimap2's `1 - de`) and the end cell; `cpu_reference_counts` is the bit-exact
+  Python oracle. Optional diagonal band (`diag`, `band`).
+- Measured on 165,650 nanopore read/window pairs up to 115 kb (RTX 5070 Ti): full matrix 38.0 s
+  (100.8 GCUPS); banded (half-width max(500, 5% of read)) 8.3 s, vs 34.8 s for minimap2's CPU
+  base-level alignment on 6 threads. Used by prFBA `mag_read_lca.py --backend cuda`.
+
 ## [0.2.0] — 2026-06-11
 
 ### Added
