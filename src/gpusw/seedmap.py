@@ -205,17 +205,38 @@ def build_index(codes, contigs, out_dir, *, k=19, w=10, part_bp=400_000_000, chu
 class SeedIndex:
     """Loaded index parts; each part is moved to the GPU when mapped (one at a time)."""
 
-    def __init__(self, idx_dir, keep_on_gpu=False):
+    def __init__(self, idx_dir, keep_on_gpu=False, lazy=None, lazy_frac=0.15):
+        """lazy=None: memory-map the parts (page cache, reclaimable by other jobs) when the index exceeds
+        lazy_frac of host RAM, else load and pin them (fastest uploads)."""
         self.dir = idx_dir
         self.meta = json.load(open(os.path.join(idx_dir, "index.json")))
         self.k, self.w = self.meta["k"], self.meta["w"]
-        self.parts = [dict(np.load(os.path.join(idx_dir, p["file"]))) for p in self.meta["parts"]]
-        self.genomes = np.unique(np.concatenate([p["genome"] for p in self.parts]))
+        tot = sum(os.path.getsize(os.path.join(idx_dir, p["file"])) for p in self.meta["parts"])
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        self.lazy = (tot > lazy_frac * ram) if lazy is None else lazy
+        self.parts = [self._load_part(p["file"]) for p in self.meta["parts"]]
+        self.genomes = np.unique(np.concatenate([np.asarray(p["genome"]) for p in self.parts]))
         for p in self.parts:
-            p["gid"] = np.searchsorted(self.genomes, p["genome"]).astype(np.int32)
+            p["gid"] = np.searchsorted(self.genomes, np.asarray(p["genome"])).astype(np.int32)
         self.keep = keep_on_gpu
         self._dev = {}
-        self._pin()
+        if not self.lazy:
+            self._pin()
+
+    def _load_part(self, fname):
+        path = os.path.join(self.dir, fname)
+        if not self.lazy:
+            return dict(np.load(path))
+        d = path[:-4] + ".npy.d"                    # one-time extraction of the npz into mmap-able .npy files
+        if not os.path.exists(os.path.join(d, "DONE")):
+            os.makedirs(d, exist_ok=True)
+            with np.load(path) as z:
+                for key in z.files:
+                    np.save(os.path.join(d, key + ".npy"), z[key])
+            open(os.path.join(d, "DONE"), "w").close()
+        return {f[:-4]: (np.load(os.path.join(d, f), mmap_mode="r") if f[:-4] in ("codes", "hash", "pos", "strand")
+                         else np.load(os.path.join(d, f), allow_pickle=False))
+                for f in os.listdir(d) if f.endswith(".npy")}
 
     def _pin(self, max_frac=0.3):
         """Move the parts' arrays into page-locked host memory (much faster host->device copies)
