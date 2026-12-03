@@ -109,3 +109,22 @@ def test_chunked_preparation_equals_single_chunk(tmp_path):
         assert np.array_equal(np.sort(one[k]), np.sort(many[k])), k
     assert np.array_equal(one["best"]["unit"], many["best"]["unit"])
     assert np.array_equal(one["best"]["score"], many["best"]["score"])
+
+
+def test_fastq_reader_chains_files(tmp_path):
+    """A comma-separated path list reads as one stream (a sample's runs), gz or plain, and a file
+    without a final newline does not fuse its last record with the next file's first."""
+    import gzip
+    from gpusw.seedmap import FastqReader
+    recs = [(f"r{i}", "ACGT" * (5 + i), "I" * (20 + 4 * i)) for i in range(5)]
+    txt = ["@%s\n%s\n+\n%s\n" % r for r in recs]
+    a, b, c = tmp_path / "a.fq.gz", tmp_path / "b.fq", tmp_path / "c.fq"
+    with gzip.open(a, "wt") as fh:
+        fh.write("".join(txt[:2]))
+    b.write_text("".join(txt[2:4]).rstrip("\n"))
+    c.write_text(txt[4])
+    r = FastqReader(f"{a},{b},{c}")
+    out = r.take(100)
+    r.close()
+    assert list(out[0]) == [x[0] for x in recs]
+    assert list(out[3]) == [len(x[1]) for x in recs]

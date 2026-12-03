@@ -345,20 +345,52 @@ def _revcomp_buffer(buf, offs, lens):
     return rc
 
 
+def _open_fastq(path):
+    if path.endswith(".gz"):
+        try:
+            from isal import igzip  # noqa: PLC0415
+            return igzip.open(path, "rb")
+        except ImportError:
+            import gzip  # noqa: PLC0415
+            return gzip.open(path, "rb")
+    return open(path, "rb")
+
+
+class _ChainedFiles:
+    """Read several FASTQ files (e.g. the runs of one sample, same mate) as one stream, in order.
+    A file that does not end in a newline gets one, so records never fuse across files."""
+
+    def __init__(self, paths):
+        self.paths, self.i, self.f, self.last = list(paths), 0, None, b"\n"
+
+    def read(self, n):
+        while self.i < len(self.paths):
+            if self.f is None:
+                self.f = _open_fastq(self.paths[self.i])
+            out = self.f.read(n)
+            if out:
+                self.last = out[-1:]
+                return out
+            self.f.close()
+            self.f, self.i = None, self.i + 1
+            if self.last != b"\n":
+                self.last = b"\n"
+                return b"\n"
+        return b""
+
+    def close(self):
+        if self.f is not None:
+            self.f.close()
+
+
 class FastqReader:
     """Block reader for FASTQ (.gz through isal when available, else gzip); yields parsed records in
-    bulk. ``take(n)`` returns up to n records (fewer at EOF) as parse_fastq_chunk tuples."""
+    bulk. ``take(n)`` returns up to n records (fewer at EOF) as parse_fastq_chunk tuples. ``path``
+    may be a comma-separated list (or a list) of files read one after another, e.g. a sample's runs."""
 
     def __init__(self, path, block=32 << 20):
-        if path.endswith(".gz"):
-            try:
-                from isal import igzip  # noqa: PLC0415
-                self.f = igzip.open(path, "rb")
-            except ImportError:
-                import gzip  # noqa: PLC0415
-                self.f = gzip.open(path, "rb")
-        else:
-            self.f = open(path, "rb")
+        paths = path.split(",") if isinstance(path, str) else list(path)
+        self.f = _open_fastq(paths[0]) if len(paths) == 1 else _ChainedFiles(paths)
         self.block, self.buf, self.eof = block, b"", False
 
     def take(self, n, want_err=False):
