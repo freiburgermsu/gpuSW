@@ -28,7 +28,7 @@ def test_parser_matches_plain(tmp_path):
     rdr = seedmap.FastqReader(p, block=1 << 14)        # small blocks: records straddle block edges
     got_ids, got = [], []
     while True:
-        ids, codes, offs, lens, _, _ = rdr.take(777)
+        ids, codes, offs, lens = rdr.take(777)[:4]
         if not ids:
             break
         got_ids += ids
@@ -77,10 +77,35 @@ def test_mapper_truth(tmp_path):
     offs = np.concatenate([[0], np.cumsum(lens[:-1])]).astype(np.int64)
     res = seedmap.map_batch(idx, np.concatenate(allr), offs, lens, dict(match=2, mismatch=-4, gap_open=-6, gap_extend=-2))
     best = {}
-    for r, gn, sc, ws, st in zip(res["read"], res["genome"], res["score"], res["wstart"], res["strand"]):
+    for r, gn, sc, ws, st in zip(res["read"], idx.genomes[res["gid"].astype(np.int64)], res["score"], res["wstart"], res["strand"]):
         if r not in best or sc > best[r][1]:
             best[r] = (gn, sc, ws, st)
     ok = sum(1 for i, (g, p, st) in enumerate(truth)
              if i in best and best[i][0] == f"g{g}" and abs(best[i][2] - p) <= 60 and best[i][3] == st)
     assert ok / 4000 >= 0.995
     assert sum(1 for i in range(4000, 4500) if i in best and best[i][1] >= 60) == 0
+
+
+def test_chunked_preparation_equals_single_chunk(tmp_path):
+    """Reads prepared in many small sub-chunks must give exactly the single-chunk result."""
+    rng = np.random.default_rng(5)
+    G, L = 4, 100_000
+    genomes = [rng.integers(0, 4, L).astype(np.uint8) for _ in range(G)]
+    seedmap.build_index(np.concatenate(genomes), [(f"g{i}::c0", i * L, L) for i in range(G)], str(tmp_path / "idx"),
+                        part_bp=150_000, log=lambda *a: None)
+    idx = seedmap.SeedIndex(str(tmp_path / "idx"))
+    reads = []
+    for _ in range(3000):
+        g, p = int(rng.integers(0, G)), int(rng.integers(0, L - 200))
+        s = genomes[g][p:p + int(rng.integers(60, 151))].copy()
+        reads.append(RC[s[::-1]] if rng.random() < 0.5 else s)
+    lens = np.array([len(r) for r in reads], np.int32)
+    offs = np.concatenate([[0], np.cumsum(lens[:-1])]).astype(np.int64)
+    codes = np.concatenate(reads)
+    sch = dict(match=2, mismatch=-4, gap_open=-6, gap_extend=-2)
+    one = seedmap.map_batch(idx, codes, offs, lens, sch, chunk_bases=10**9, collapse=(3000, False))
+    many = seedmap.map_batch(idx, codes, offs, lens, sch, chunk_bases=5_000, collapse=(3000, False))
+    for k in ("read", "gid", "score", "matches", "columns", "strand", "wstart"):
+        assert np.array_equal(np.sort(one[k]), np.sort(many[k])), k
+    assert np.array_equal(one["best"]["unit"], many["best"]["unit"])
+    assert np.array_equal(one["best"]["score"], many["best"]["score"])

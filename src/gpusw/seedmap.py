@@ -99,6 +99,20 @@ extern "C" __global__ void expand(const long long* __restrict__ lo, const long l
 }}
 """
 _KMODS: dict = {}
+PROFILE = {}          # stage -> seconds, filled when GPUSW_PROFILE=1
+
+
+def _tick(name, t0):
+    """Stage timer (GPU-synchronizing) active only with GPUSW_PROFILE=1."""
+    import time  # noqa: PLC0415
+    if not os.environ.get("GPUSW_PROFILE"):
+        return t0
+    import cupy as cp  # noqa: PLC0415
+    cp.cuda.Device().synchronize()
+    t = time.time()
+    if t0 is not None:
+        PROFILE[name] = PROFILE.get(name, 0.0) + t - t0
+    return t
 
 
 def _kernels(k, w):
@@ -199,6 +213,26 @@ class SeedIndex:
             p["gid"] = np.searchsorted(self.genomes, p["genome"]).astype(np.int32)
         self.keep = keep_on_gpu
         self._dev = {}
+        self._pin()
+
+    def _pin(self, max_frac=0.3):
+        """Move the parts' arrays into page-locked host memory (much faster host->device copies)
+        when the whole index fits in max_frac of host RAM."""
+        try:
+            import cupyx  # noqa: PLC0415
+            tot = sum(v.nbytes for p in self.parts for v in p.values() if isinstance(v, np.ndarray))
+            ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            if tot > max_frac * ram:
+                return
+            for p in self.parts:
+                for key in ("codes", "hash", "pos", "strand", "start", "length"):
+                    a = p[key]
+                    b = cupyx.empty_pinned(a.shape, dtype=a.dtype)
+                    b[...] = a
+                    p[key] = b
+            self.pinned = True
+        except Exception:  # noqa: BLE001
+            self.pinned = False
 
     def dev(self, i):
         import cupy as cp  # noqa: PLC0415
@@ -383,13 +417,31 @@ def prefetch(iterable, depth=2):
         yield x
 
 
-def auto_batch(paired, read_len=150, frac=0.35, bytes_per_base=40):
+def share_gpu(n_workers):
+    """Cap this process's CuPy memory pool at ~90% of the card / n_workers, so several workers can
+    share one GPU (the pool otherwise keeps freed blocks and starves the others)."""
+    import cupy as cp  # noqa: PLC0415
+    total = cp.cuda.Device().mem_info[1]
+    cp.get_default_memory_pool().set_limit(size=int(0.9 * total / max(1, n_workers)))
+
+
+def avail_bytes():
+    """Memory this process can still allocate: the device's free memory, or what is left under the
+    pool limit if one is set (share_gpu)."""
+    import cupy as cp  # noqa: PLC0415
+    pool = cp.get_default_memory_pool()
+    free = cp.cuda.Device().mem_info[0] + pool.free_bytes()
+    lim = pool.get_limit()
+    return min(free, lim - pool.used_bytes()) if lim else free
+
+
+def auto_batch(paired, read_len=150, frac=0.35, bytes_per_base=9):
     """Read units per batch that fit ``frac`` of the card's free memory (~40 B of transient device
     memory per read base: hashes, minimizer marks, packing, both strands)."""
     import cupy as cp  # noqa: PLC0415
-    free = cp.cuda.Device().mem_info[0]
+    free = avail_bytes()
     per_unit = (2 if paired else 1) * read_len * bytes_per_base
-    return int(max(10_000, min(2_000_000, frac * free / per_unit)))
+    return int(max(10_000, min(4_000_000, frac * free / per_unit)))
 
 
 def _subset(codes, offs, lens, sel):
@@ -413,8 +465,10 @@ def map_reads_safe(index, codes, offs, lens, scheme=None, _depth=0, **kw):
             raise
         h = lens.size // 2
         parts = []
+        kw = {k_: v for k_, v in kw.items() if k_ != "collapse"}
         for sel in (np.arange(0, h), np.arange(h, lens.size)):
             r = map_reads_safe(index, *_subset(codes, offs, lens, sel), scheme, _depth=_depth + 1, **kw)
+            r.pop("best", None)
             if r["read"].size:
                 r["read"] = sel[r["read"].astype(np.int64)]
             parts.append(r)
@@ -427,9 +481,14 @@ def map_stream(index, r1, r2=None, scheme=None, *, batch=None, want_err=False, *
     card's free memory; an out-of-memory batch is split and retried."""
     if not batch:
         batch = auto_batch(r2 is not None)
+    import cupy as cp  # noqa: PLC0415
     for b in prefetch(iter_batches(r1, r2, batch=batch, want_err=want_err)):
-        res = map_reads_safe(index, b["codes"], b["offs"], b["lens"], scheme, **map_kw)
-        yield b, res, best_per_read_genome(res, b["n"], b["paired"])
+        cp.get_default_memory_pool().free_all_blocks()
+        res = map_reads_safe(index, b["codes"], b["offs"], b["lens"], scheme, collapse=(b["n"], b["paired"]), **map_kw)
+        best = res.pop("best", None)
+        if best is None:
+            best = best_per_read_genome(res, b["n"], b["paired"])
+        yield b, res, best
 
 
 def build_index_from_fasta(paths, out_dir, *, genome_of_path=None, min_len=0, **kw):
@@ -493,45 +552,81 @@ def paf_lines(best, ids, index, lens_unit):
 
 
 # ------------------------------------------------------------------------------------------ map
-def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, min_seeds=1, max_cand=16,
-              pad=24, band=None, K=4):
+def _prepare_reads(codes, offs, lens, k, w, chunk_bases):
+    """Device buffers for a batch: qall (forward | reverse complement, separator after each read),
+    the padded read offsets, and the read minimizers (hash, strand, read index, position in read).
+    The per-base transient arrays (k-mer hashes, marks, packing indices) exist only for one
+    sub-chunk of ~chunk_bases at a time."""
+    import cupy as cp  # noqa: PLC0415
+    nreads = lens.size
+    roffs = offs + np.arange(nreads, dtype=np.int64)          # one separator after each read
+    buf_size = int(codes.size) + nreads
+    dq = cp.full(buf_size, SEP, dtype=cp.uint8)
+    drc = cp.full(buf_size, SEP, dtype=cp.uint8)
+    comp = cp.asarray(_COMP_SEP)
+    QH, QS, QM, QP = [], [], [], []
+    cum = np.concatenate([[0], np.cumsum(lens, dtype=np.int64)])
+    r0 = 0
+    while r0 < nreads:
+        r1 = int(np.searchsorted(cum, cum[r0] + chunk_bases, side="right")) - 1
+        r1 = max(r1, r0 + 1)
+        r1 = min(r1, nreads)
+        b0, b1 = int(cum[r0]), int(cum[r1])
+        sub = cp.asarray(codes[b0:b1])
+        sl = cp.asarray(lens[r0:r1])
+        sro = cp.asarray(roffs[r0:r1])
+        it = cp.int32 if buf_size < 2 ** 31 else cp.int64
+        pos = cp.arange(b0, b1, dtype=it)                       # global base index of this chunk
+        pos += cp.repeat((sro - cp.asarray(offs[r0:r1])).astype(it), sl)
+        dq[pos] = sub
+        pos *= -1
+        pos += cp.repeat((2 * sro + sl.astype(cp.int64) - 1).astype(it), sl)
+        drc[pos] = comp[sub]
+        del pos, sub
+        # minimizers over this chunk's span of the padded forward buffer
+        s0, s1 = int(roffs[r0]), int(roffs[r1 - 1] + lens[r1 - 1] + 1)
+        mp, mh, ms = _minimizers(dq[s0:s1], k, w)
+        mp = mp + s0
+        mate = (cp.searchsorted(sro, mp, side="right") - 1).astype(cp.int32)
+        QP.append((mp - sro[mate]).astype(cp.int32))
+        QM.append(mate + r0)
+        QH.append(mh)
+        QS.append(ms)
+        del mp, sl, sro
+        r0 = r1
+    qh = cp.concatenate(QH) if QH else cp.zeros(0, cp.uint64)
+    qs = cp.concatenate(QS) if QS else cp.zeros(0, cp.uint8)
+    qmate = cp.concatenate(QM) if QM else cp.zeros(0, cp.int32)
+    qpos = cp.concatenate(QP) if QP else cp.zeros(0, cp.int32)
+    qall = cp.concatenate([dq, drc])
+    del dq, drc
+    return qall, cp.asarray(roffs), buf_size, qh, qs, qmate, qpos
+
+
+def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, min_seeds=1, max_cand=8,
+              pad=24, band=None, K=4, min_keep_score=30, chunk_bases=None, collapse=None):
     """Map a batch of reads (codes/offs/lens from :func:`parse_fastq_chunk`) against every part.
-    Returns a dict of numpy arrays, one entry per scored candidate: read (index in batch), part,
-    contig (index in part), genome (str), strand (0/1), wstart/wlen (window in contig coordinates),
-    score, matches, columns, identity, end_ref, end_query, seeds (votes)."""
+    Returns a dict of numpy arrays, one entry per scored candidate with score >= min_keep_score:
+    read (index in batch), part, contig (index in part), gid, genome, strand (0/1), wstart/wlen
+    (window in contig coordinates), score, matches, columns, identity, end_ref, end_query, seeds.
+    With collapse=(n_units, paired) it also returns res["best"]: the best candidate per (read unit,
+    genome), computed on the GPU (see best_per_read_genome)."""
     import cupy as cp  # noqa: PLC0415
     k, w = index.k, index.w
     params = _scheme_params(scheme)
     fn_warp = _warp_module(params, K)
     _, _, fn_exp = _kernels(k, w)
-    nreads = lens.size
-    roffs = offs + np.arange(nreads, dtype=np.int64)          # one separator after each read
-    dcodes, dlen32 = cp.asarray(codes), cp.asarray(lens)
-    dro = cp.asarray(roffs)
-    total = int(codes.size)
-    it = cp.int32 if total + nreads < 2 ** 31 else cp.int64
-    pos = cp.arange(total, dtype=it)
-    pos += cp.repeat((dro - cp.asarray(offs)).astype(it), dlen32)   # read's shift into the padded buffer
-    dq = cp.full(total + nreads, SEP, dtype=cp.uint8)
-    dq[pos] = dcodes
-    # per-read reverse complement at the same offsets: dst = start + len - 1 - (pos - start)
-    pos *= -1
-    pos += cp.repeat((2 * dro + dlen32.astype(cp.int64) - 1).astype(it), dlen32)
-    drc = cp.full(total + nreads, SEP, dtype=cp.uint8)
-    drc[pos] = cp.asarray(_COMP_SEP)[dcodes]
-    del pos, dcodes
-    buf_size = total + nreads
-    qpos_g, qh, qs = _minimizers(dq, k, w)
-    droffs = cp.asarray(roffs)
-    qmate = (cp.searchsorted(droffs, qpos_g, side="right") - 1).astype(cp.int32)
-    qpos = (qpos_g - droffs[qmate]).astype(cp.int32)
+    if chunk_bases is None:
+        chunk_bases = int(max(5e6, min(1.5e8, 0.15 * avail_bytes() / 40)))
+    t_ = _tick(None, None)
+    qall, dro, buf_size, qh, qs, qmate, qpos = _prepare_reads(codes, offs, lens, k, w, chunk_bases)
+    t_ = _tick("prepare", t_)
     dlens = cp.asarray(lens)
-    qall = cp.concatenate([dq, drc])
-    del drc
     out = {k_: [] for k_ in ("read", "part", "contig", "gid", "strand", "wstart", "wlen", "score",
                               "matches", "columns", "end_ref", "end_query", "seeds")}
     for pi in range(len(index.parts)):
         P = index.dev(pi)
+        t_ = _tick("upload", t_)
         lo = cp.searchsorted(P["hash"], qh, side="left")
         hi = cp.searchsorted(P["hash"], qh, side="right")
         cnt = hi - lo
@@ -544,10 +639,12 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         nq = int(qh.size)
         fn_exp(((nq + 255) // 256,), (256,), (lo.astype(cp.int64), cnt, off, np.int64(nq), P["pos"],
                                               P["strand"], qmate, qpos, qs, dlens, keys))
+        del lo, hi, cnt, off
+        t_ = _tick("lookup_expand", t_)
         keys = cp.sort(keys)
         uk, idx0 = cp.unique(keys, return_index=True)
         cnts = cp.diff(cp.concatenate([idx0, cp.asarray([keys.size])])).astype(cp.int32)
-        del keys
+        del keys, idx0
         # neighbour-smoothed votes (same mate/strand, bin +-1)
         nb = cnts.copy()
         for dlt in (-1, 1):
@@ -565,6 +662,8 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         if cand.size == 0:
             continue
         ck, cv = uk[cand], nb[cand]
+        del uk, cnts, nb, jl, left_same, keep, cand
+        t_ = _tick("vote", t_)
         mate = (ck >> np.uint64(30)).astype(cp.int64)
         strand = ((ck >> np.uint64(29)) & np.uint64(1)).astype(cp.int32)
         binv = (ck & np.uint64((1 << 29) - 1)).astype(cp.int64)
@@ -594,6 +693,7 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         dg = (diag - ws).astype(cp.int32)
         bwv = cp.full(mate.size, band if band else 16, dtype=cp.int32)
         n = int(mate.size)
+        t_ = _tick("windows", t_)
         order = cp.argsort(-(ql.astype(cp.int64) * cp.minimum(rl, 2 * bwv + 32 * K))).astype(cp.int32)
         res = {k_: cp.zeros(n, dtype=cp.int32) for k_ in ("score", "matches", "columns", "end_ref", "end_query")}
         sms = cp.cuda.Device().attributes["MultiProcessorCount"]
@@ -608,20 +708,49 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         fn_warp((nwarps // 4,), (128,), (qall, qo.astype(cp.int64), ql, P["codes"], ws.astype(cp.int64), rl, order,
                                          np.int32(n), counter, dg, bwv, bnd, np.int64(bstride), res["score"],
                                          res["matches"], res["columns"], res["end_ref"], res["end_query"]))
-        gen = index.parts[pi]["gid"]
-        cih = cp.asnumpy(ci)
-        out["read"].append(cp.asnumpy(mate))
-        out["part"].append(np.full(n, pi, np.int16))
-        out["contig"].append(cih)
-        out["gid"].append(gen[cih])
-        out["strand"].append(cp.asnumpy(strand).astype(np.int8))
-        out["wstart"].append(cp.asnumpy(ws - cs[good] if False else ws - P["start"][ci]))
-        out["wlen"].append(cp.asnumpy(rl))
+        del bnd, order, qo
+        t_ = _tick("score", t_)
+        kept = res["score"] >= min_keep_score               # drop noise candidates on the device
+        gid = cp.asarray(index.parts[pi]["gid"])[ci]
+        out["read"].append(mate[kept])
+        out["part"].append(cp.full(int(kept.sum()), pi, cp.int16))
+        out["contig"].append(ci[kept])
+        out["gid"].append(gid[kept])
+        out["strand"].append(strand[kept].astype(cp.int8))
+        out["wstart"].append((ws - P["start"][ci])[kept])
+        out["wlen"].append(rl[kept])
         for k_ in ("score", "matches", "columns", "end_ref", "end_query"):
-            out[k_].append(cp.asnumpy(res[k_]))
-        out["seeds"].append(cp.asnumpy(cv))
-    res = {k_: (np.concatenate(v) if v else np.zeros(0, np.int64)) for k_, v in out.items()}
-    res["genome"] = index.genomes[res["gid"].astype(np.int64)] if res["gid"].size else np.zeros(0, dtype=index.genomes.dtype)
-    c = res["columns"].astype(np.float64) if res["columns"].size else np.zeros(0)
-    res["identity"] = np.divide(res["matches"], c, out=np.zeros(c.size), where=c > 0)
+            out[k_].append(res[k_][kept])
+        out["seeds"].append(cv[kept])
+        del res, kept
+        t_ = _tick("keep", t_)
+    del qall, qh, qs, qmate, qpos
+    dres = {k_: (cp.concatenate(v) if v else cp.zeros(0, cp.int64)) for k_, v in out.items()}
+    best = None
+    if collapse is not None and dres["read"].size:
+        nu, paired = collapse
+        unit = dres["read"] % nu if paired else dres["read"]
+        o = cp.lexsort(cp.stack([-dres["matches"].astype(cp.int64), -dres["score"].astype(cp.int64),
+                                 dres["gid"].astype(cp.int64), unit.astype(cp.int64)]))
+        u, g = unit[o], dres["gid"][o]
+        first = cp.ones(o.size, dtype=bool)
+        first[1:] = (u[1:] != u[:-1]) | (g[1:] != g[:-1])
+        o = o[first]
+        o2 = o[cp.lexsort(cp.stack([-dres["score"][o].astype(cp.int64), unit[o].astype(cp.int64)]))]
+        best = {k_: cp.asnumpy(v[o2]) for k_, v in dres.items()}
+        best["unit"] = cp.asnumpy(unit[o2]).astype(np.int64)
+    t_ = _tick("collapse", t_)
+    out = {k_: cp.asnumpy(v) for k_, v in dres.items()}
+    del dres
+    t_ = _tick("to_host", t_)
+    res = out
+
+    def _finish(r):
+        # genome names are NOT materialized per row (index.genomes[r["gid"]] when needed)
+        c = r["columns"].astype(np.float64) if r["columns"].size else np.zeros(0)
+        r["identity"] = np.divide(r["matches"], c, out=np.zeros(c.size), where=c > 0)
+        return r
+    res = _finish(res)
+    if best is not None:
+        res["best"] = _finish(best)
     return res
