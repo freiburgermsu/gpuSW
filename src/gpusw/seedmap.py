@@ -31,7 +31,8 @@ import numpy as np
 from .warp import _LUT, _module as _warp_module, _scheme_params
 
 __all__ = ["build_index", "build_index_from_fasta", "SeedIndex", "map_batch", "parse_fastq_chunk",
-           "FastqReader", "iter_batches", "best_per_read_genome", "paf_lines"]
+           "FastqReader", "iter_batches", "best_per_read_genome", "paf_lines", "prefetch", "map_stream",
+           "raw_records"]
 
 SEP = 5
 _COMP_SEP = np.array([3, 2, 1, 0, 4, SEP], dtype=np.uint8)
@@ -193,6 +194,9 @@ class SeedIndex:
         self.meta = json.load(open(os.path.join(idx_dir, "index.json")))
         self.k, self.w = self.meta["k"], self.meta["w"]
         self.parts = [dict(np.load(os.path.join(idx_dir, p["file"]))) for p in self.meta["parts"]]
+        self.genomes = np.unique(np.concatenate([p["genome"] for p in self.parts]))
+        for p in self.parts:
+            p["gid"] = np.searchsorted(self.genomes, p["genome"]).astype(np.int32)
         self.keep = keep_on_gpu
         self._dev = {}
 
@@ -219,7 +223,7 @@ def parse_fastq_chunk(buf, limit=None, want_err=False):
     if limit is not None:
         nrec = min(nrec, int(limit))
     if nrec == 0:
-        return [], np.zeros(0, np.uint8), np.zeros(0, np.int64), np.zeros(0, np.int32), None, 0
+        return [], np.zeros(0, np.uint8), np.zeros(0, np.int64), np.zeros(0, np.int32), None, 0, None
     nl = nl[:nrec * 4]
     h0 = np.empty(nrec, np.int64)
     h0[0] = 0
@@ -250,7 +254,8 @@ def parse_fastq_chunk(buf, limit=None, want_err=False):
         qo = np.zeros(nrec, np.int64)
         np.cumsum((q1 - q0)[:-1], out=qo[1:])
         err = (np.add.reduceat(e, qo) / np.maximum(q1 - q0, 1)).astype(np.float32)
-    return ids, codes, offs, lens, err, int(nl[-1] + 1)
+    spans = np.stack([h0, q1 + 1], axis=1)
+    return ids, codes, offs, lens, err, int(nl[-1] + 1), spans
 
 
 _PHRED_ERR = (10.0 ** (-(np.arange(256) - 33).clip(0, 93) / 10.0)).astype(np.float32)
@@ -305,8 +310,9 @@ class FastqReader:
                 break
             self.buf += more
         parsed = parse_fastq_chunk(self.buf, limit=n, want_err=want_err)
+        raw = self.buf
         self.buf = self.buf[parsed[5]:]
-        return parsed
+        return parsed + (raw,)
 
     def close(self):
         self.f.close()
@@ -317,19 +323,21 @@ def _strip_mate(ids):
 
 
 def iter_batches(r1, r2=None, batch=500_000, want_err=False):
+    """Yield batches: dict(ids, codes, offs, lens, err, n, paired, raw=[(bytes, spans) per mate file])."""
     """Yield batches: dict(ids, codes, offs, lens, err, n) where reads 0..n-1 are mate 1 (or single
     reads) and n..2n-1 mate 2 (paired)."""
     a, b = FastqReader(r1), (FastqReader(r2) if r2 else None)
     try:
         while True:
-            i1, c1, o1, l1, e1, _ = a.take(batch, want_err)
+            i1, c1, o1, l1, e1, _, sp1, raw1 = a.take(batch, want_err)
             n = len(i1)
             if n == 0:
                 return
             if b is None:
-                yield dict(ids=_strip_mate(i1), codes=c1, offs=o1, lens=l1, err=e1, n=n, paired=False)
+                yield dict(ids=_strip_mate(i1), codes=c1, offs=o1, lens=l1, err=e1, n=n, paired=False,
+                           raw=[(raw1, sp1)])
                 continue
-            i2, c2, o2, l2, e2, _ = b.take(n)
+            i2, c2, o2, l2, e2, _, sp2, raw2 = b.take(n)
             if len(i2) != n:
                 raise ValueError(f"mate files differ in length near read {i1[len(i2)] if len(i2) < n else '?'}")
             ids = _strip_mate(i1)
@@ -337,14 +345,94 @@ def iter_batches(r1, r2=None, batch=500_000, want_err=False):
                 bad = next(k for k, (x, y) in enumerate(zip(ids, _strip_mate(i2))) if x != y)
                 raise ValueError(f"mate files out of step: {i1[bad]} vs {i2[bad]}")
             yield dict(ids=ids, codes=np.concatenate([c1, c2]), offs=np.concatenate([o1, o2 + c1.size]),
-                       lens=np.concatenate([l1, l2]), err=e1, n=n, paired=True)
+                       lens=np.concatenate([l1, l2]), err=e1, n=n, paired=True, raw=[(raw1, sp1), (raw2, sp2)])
     finally:
         a.close()
         if b:
             b.close()
 
 
-def build_index_from_fasta(paths, out_dir, *, genome_of_path=None, **kw):
+def raw_records(batch, units):
+    """Original FASTQ text of the given read units: one bytes object per mate file."""
+    out = []
+    for raw, sp in batch["raw"]:
+        out.append(b"".join(raw[int(sp[u, 0]):int(sp[u, 1])] for u in units))
+    return out
+
+
+def prefetch(iterable, depth=2):
+    """Run an iterator in a background thread (I/O and numpy release the GIL), depth items ahead."""
+    import queue  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    q, END = queue.Queue(depth), object()
+
+    def work():
+        try:
+            for x in iterable:
+                q.put(x)
+        except BaseException as e:  # noqa: BLE001
+            q.put(e)
+        q.put(END)
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        x = q.get()
+        if x is END:
+            return
+        if isinstance(x, BaseException):
+            raise x
+        yield x
+
+
+def auto_batch(paired, read_len=150, frac=0.35, bytes_per_base=40):
+    """Read units per batch that fit ``frac`` of the card's free memory (~40 B of transient device
+    memory per read base: hashes, minimizer marks, packing, both strands)."""
+    import cupy as cp  # noqa: PLC0415
+    free = cp.cuda.Device().mem_info[0]
+    per_unit = (2 if paired else 1) * read_len * bytes_per_base
+    return int(max(10_000, min(2_000_000, frac * free / per_unit)))
+
+
+def _subset(codes, offs, lens, sel):
+    """Reads ``sel`` (in order) of a batch as a new (codes, offs, lens)."""
+    l2 = lens[sel]
+    o2 = np.zeros(sel.size, np.int64)
+    if sel.size > 1:
+        np.cumsum(l2[:-1], out=o2[1:])
+    idx = np.repeat(offs[sel] - o2, l2) + np.arange(int(l2.sum()))
+    return codes[idx], o2, l2
+
+
+def map_reads_safe(index, codes, offs, lens, scheme=None, _depth=0, **kw):
+    """map_batch that splits the batch in half and retries when the card runs out of memory."""
+    import cupy as cp  # noqa: PLC0415
+    try:
+        return map_batch(index, codes, offs, lens, scheme, **kw)
+    except cp.cuda.memory.OutOfMemoryError:
+        cp.get_default_memory_pool().free_all_blocks()
+        if lens.size < 2 or _depth > 8:
+            raise
+        h = lens.size // 2
+        parts = []
+        for sel in (np.arange(0, h), np.arange(h, lens.size)):
+            r = map_reads_safe(index, *_subset(codes, offs, lens, sel), scheme, _depth=_depth + 1, **kw)
+            if r["read"].size:
+                r["read"] = sel[r["read"].astype(np.int64)]
+            parts.append(r)
+        return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+
+
+def map_stream(index, r1, r2=None, scheme=None, *, batch=None, want_err=False, **map_kw):
+    """Stream reads (pairs) through the GPU mapper. Yields (batch, res, best) per batch; best is
+    best_per_read_genome(res) (one row per read unit and genome). batch=None sizes batches from the
+    card's free memory; an out-of-memory batch is split and retried."""
+    if not batch:
+        batch = auto_batch(r2 is not None)
+    for b in prefetch(iter_batches(r1, r2, batch=batch, want_err=want_err)):
+        res = map_reads_safe(index, b["codes"], b["offs"], b["lens"], scheme, **map_kw)
+        yield b, res, best_per_read_genome(res, b["n"], b["paired"])
+
+
+def build_index_from_fasta(paths, out_dir, *, genome_of_path=None, min_len=0, **kw):
     """FASTA files (plain/.gz; one genome per file, or any) -> index. Contig names become
     '<genome>::<contig>' with genome = file stem unless genome_of_path(path) says otherwise."""
     import gzip  # noqa: PLC0415
@@ -356,7 +444,7 @@ def build_index_from_fasta(paths, out_dir, *, genome_of_path=None, **kw):
         with op(p, "rt") as fh:
             for line in list(fh) + [">"]:
                 if line.startswith(">"):
-                    if name is not None:
+                    if name is not None and sum(len(x) for x in buf) >= min_len:
                         c = _LUT[np.frombuffer("".join(buf).encode(), dtype=np.uint8)]
                         chunks.append(c)
                         contigs.append((f"{g}::{name}", off, c.size))
@@ -374,7 +462,7 @@ def best_per_read_genome(res, nreads_unit, paired):
     if res["read"].size == 0:
         return {k: v[:0] for k, v in res.items()} | {"unit": np.zeros(0, np.int64)}
     unit = res["read"] % nreads_unit if paired else res["read"].astype(np.int64)
-    gid = np.unique(res["genome"], return_inverse=True)[1]
+    gid = res["gid"].astype(np.int64)
     o = np.lexsort((-res["matches"], -res["score"], gid, unit))
     u, g = unit[o], gid[o]
     first = np.ones(o.size, dtype=bool)
@@ -416,17 +504,31 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
     params = _scheme_params(scheme)
     fn_warp = _warp_module(params, K)
     _, _, fn_exp = _kernels(k, w)
-    buf, roffs = _pack_with_sep(codes, offs, lens)
-    rcbuf = _revcomp_buffer(buf, roffs, lens)
     nreads = lens.size
-    dq = cp.asarray(buf)
+    roffs = offs + np.arange(nreads, dtype=np.int64)          # one separator after each read
+    dcodes, dlen32 = cp.asarray(codes), cp.asarray(lens)
+    dro = cp.asarray(roffs)
+    total = int(codes.size)
+    it = cp.int32 if total + nreads < 2 ** 31 else cp.int64
+    pos = cp.arange(total, dtype=it)
+    pos += cp.repeat((dro - cp.asarray(offs)).astype(it), dlen32)   # read's shift into the padded buffer
+    dq = cp.full(total + nreads, SEP, dtype=cp.uint8)
+    dq[pos] = dcodes
+    # per-read reverse complement at the same offsets: dst = start + len - 1 - (pos - start)
+    pos *= -1
+    pos += cp.repeat((2 * dro + dlen32.astype(cp.int64) - 1).astype(it), dlen32)
+    drc = cp.full(total + nreads, SEP, dtype=cp.uint8)
+    drc[pos] = cp.asarray(_COMP_SEP)[dcodes]
+    del pos, dcodes
+    buf_size = total + nreads
     qpos_g, qh, qs = _minimizers(dq, k, w)
     droffs = cp.asarray(roffs)
     qmate = (cp.searchsorted(droffs, qpos_g, side="right") - 1).astype(cp.int32)
     qpos = (qpos_g - droffs[qmate]).astype(cp.int32)
     dlens = cp.asarray(lens)
-    qall = cp.asarray(np.concatenate([buf, rcbuf]))
-    out = {k_: [] for k_ in ("read", "part", "contig", "genome", "strand", "wstart", "wlen", "score",
+    qall = cp.concatenate([dq, drc])
+    del drc
+    out = {k_: [] for k_ in ("read", "part", "contig", "gid", "strand", "wstart", "wlen", "score",
                               "matches", "columns", "end_ref", "end_query", "seeds")}
     for pi in range(len(index.parts)):
         P = index.dev(pi)
@@ -486,7 +588,7 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         mate, strand, ws, we, ci, cv, L, diag = (x[good] for x in (mate, strand, ws, we, ci, cv, L, diag))
         if mate.size == 0:
             continue
-        qo = cp.asarray(roffs)[mate] + strand.astype(cp.int64) * int(buf.size)
+        qo = dro[mate] + strand.astype(cp.int64) * int(buf_size)
         ql = L.astype(cp.int32)
         rl = (we - ws).astype(cp.int32)
         dg = (diag - ws).astype(cp.int32)
@@ -506,19 +608,20 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         fn_warp((nwarps // 4,), (128,), (qall, qo.astype(cp.int64), ql, P["codes"], ws.astype(cp.int64), rl, order,
                                          np.int32(n), counter, dg, bwv, bnd, np.int64(bstride), res["score"],
                                          res["matches"], res["columns"], res["end_ref"], res["end_query"]))
-        gen = index.parts[pi]["genome"]
+        gen = index.parts[pi]["gid"]
         cih = cp.asnumpy(ci)
         out["read"].append(cp.asnumpy(mate))
         out["part"].append(np.full(n, pi, np.int16))
         out["contig"].append(cih)
-        out["genome"].append(gen[cih])
+        out["gid"].append(gen[cih])
         out["strand"].append(cp.asnumpy(strand).astype(np.int8))
         out["wstart"].append(cp.asnumpy(ws - cs[good] if False else ws - P["start"][ci]))
         out["wlen"].append(cp.asnumpy(rl))
         for k_ in ("score", "matches", "columns", "end_ref", "end_query"):
             out[k_].append(cp.asnumpy(res[k_]))
         out["seeds"].append(cp.asnumpy(cv))
-    res = {k_: (np.concatenate(v) if v else np.zeros(0)) for k_, v in out.items()}
+    res = {k_: (np.concatenate(v) if v else np.zeros(0, np.int64)) for k_, v in out.items()}
+    res["genome"] = index.genomes[res["gid"].astype(np.int64)] if res["gid"].size else np.zeros(0, dtype=index.genomes.dtype)
     c = res["columns"].astype(np.float64) if res["columns"].size else np.zeros(0)
     res["identity"] = np.divide(res["matches"], c, out=np.zeros(c.size), where=c > 0)
     return res
