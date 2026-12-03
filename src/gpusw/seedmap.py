@@ -443,7 +443,7 @@ def avail_bytes():
     return min(free, lim - pool.used_bytes()) if lim else free
 
 
-def auto_batch(paired, read_len=150, frac=0.35, bytes_per_base=9):
+def auto_batch(paired, read_len=150, frac=0.2, bytes_per_base=9):
     """Read units per batch that fit ``frac`` of the card's free memory (~40 B of transient device
     memory per read base: hashes, minimizer marks, packing, both strands)."""
     import cupy as cp  # noqa: PLC0415
@@ -463,24 +463,33 @@ def _subset(codes, offs, lens, sel):
 
 
 def map_reads_safe(index, codes, offs, lens, scheme=None, _depth=0, **kw):
-    """map_batch that splits the batch in half and retries when the card runs out of memory."""
+    """map_batch that splits the batch in half and retries when the card runs out of memory. The retry
+    happens OUTSIDE the except block, so the failed attempt's device arrays (held by the traceback) are
+    released before the pool is flushed."""
     import cupy as cp  # noqa: PLC0415
+    oom = False
     try:
         return map_batch(index, codes, offs, lens, scheme, **kw)
     except cp.cuda.memory.OutOfMemoryError:
+        oom = True
+    if oom:
+        index._dev.clear() if not index.keep else None
         cp.get_default_memory_pool().free_all_blocks()
-        if lens.size < 2 or _depth > 8:
-            raise
+        if lens.size < 2 or _depth > 10:
+            raise cp.cuda.memory.OutOfMemoryError(0, 0, 0)
         h = lens.size // 2
         parts = []
-        kw = {k_: v for k_, v in kw.items() if k_ != "collapse"}
+        kw2 = {k_: v for k_, v in kw.items() if k_ != "collapse"}
         for sel in (np.arange(0, h), np.arange(h, lens.size)):
-            r = map_reads_safe(index, *_subset(codes, offs, lens, sel), scheme, _depth=_depth + 1, **kw)
+            r = map_reads_safe(index, *_subset(codes, offs, lens, sel), scheme, _depth=_depth + 1, **kw2)
             r.pop("best", None)
             if r["read"].size:
                 r["read"] = sel[r["read"].astype(np.int64)]
             parts.append(r)
-        return {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
+        res = {k_: np.concatenate([p[k_] for p in parts]) for k_ in parts[0]}
+        if "collapse" in kw:
+            res["best"] = best_per_read_genome(res, *kw["collapse"])
+        return res
 
 
 def map_stream(index, r1, r2=None, scheme=None, *, batch=None, want_err=False, **map_kw):
@@ -496,6 +505,8 @@ def map_stream(index, r1, r2=None, scheme=None, *, batch=None, want_err=False, *
         best = res.pop("best", None)
         if best is None:
             best = best_per_read_genome(res, b["n"], b["paired"])
+        if "unit" not in best:
+            best["unit"] = (best["read"] % b["n"]) if b["paired"] else best["read"].astype(np.int64)
         yield b, res, best
 
 
