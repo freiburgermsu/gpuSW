@@ -143,7 +143,7 @@ def _minimizers(codes_dev, k, w):
 
 
 # ------------------------------------------------------------------------------------------ index
-def build_index(codes, contigs, out_dir, *, k=19, w=10, part_bp=400_000_000, chunk_bp=50_000_000,
+def build_index(codes, contigs, out_dir, *, k=19, w=10, part_bp=400_000_000, chunk_bp=None,
                 genome_of=None, log=print):
     """codes: uint8 array (A0 C1 G2 T3 other 4) of all contigs concatenated (e.g. mag_read_lca's
     db.codes.npy, memory-mappable); contigs: list of (name, offset, length) into ``codes``.
@@ -151,6 +151,8 @@ def build_index(codes, contigs, out_dir, *, k=19, w=10, part_bp=400_000_000, chu
     strands, contig table) and ``out_dir/index.json``."""
     import cupy as cp  # noqa: PLC0415
     os.makedirs(out_dir, exist_ok=True)
+    if chunk_bp is None:                        # ~12 B of device memory per base while hashing
+        chunk_bp = int(max(2e6, min(5e7, 0.3 * avail_bytes() / 12)))
     parts, cur, cur_bp = [], [], 0
     for c in contigs:
         if cur and cur_bp + c[2] + 1 > part_bp:
@@ -233,6 +235,12 @@ class SeedIndex:
             self.pinned = True
         except Exception:  # noqa: BLE001
             self.pinned = False
+
+    def release(self):
+        """Drop device copies of the parts and return the pool's free blocks to the driver."""
+        import cupy as cp  # noqa: PLC0415
+        self._dev.clear()
+        cp.get_default_memory_pool().free_all_blocks()
 
     def dev(self, i):
         import cupy as cp  # noqa: PLC0415
@@ -628,18 +636,19 @@ def map_batch(index: SeedIndex, codes, offs, lens, scheme=None, *, max_occ=200, 
         P = index.dev(pi)
         t_ = _tick("upload", t_)
         lo = cp.searchsorted(P["hash"], qh, side="left")
-        hi = cp.searchsorted(P["hash"], qh, side="right")
-        cnt = hi - lo
-        cnt = cp.where(cnt > max_occ, 0, cnt).astype(cp.int64)
+        cnt = cp.searchsorted(P["hash"], qh, side="right")
+        cnt -= lo
+        cnt[cnt > max_occ] = 0
         tot = int(cnt.sum())
         if tot == 0:
             continue
-        off = (cp.cumsum(cnt) - cnt).astype(cp.int64)
+        off = cp.cumsum(cnt)
+        off -= cnt
         keys = cp.empty(tot, dtype=cp.uint64)
         nq = int(qh.size)
-        fn_exp(((nq + 255) // 256,), (256,), (lo.astype(cp.int64), cnt, off, np.int64(nq), P["pos"],
-                                              P["strand"], qmate, qpos, qs, dlens, keys))
-        del lo, hi, cnt, off
+        fn_exp(((nq + 255) // 256,), (256,), (lo.astype(cp.int64), cnt.astype(cp.int64), off.astype(cp.int64),
+                                              np.int64(nq), P["pos"], P["strand"], qmate, qpos, qs, dlens, keys))
+        del lo, cnt, off
         t_ = _tick("lookup_expand", t_)
         keys = cp.sort(keys)
         uk, idx0 = cp.unique(keys, return_index=True)
