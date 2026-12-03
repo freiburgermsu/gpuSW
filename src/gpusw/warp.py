@@ -54,6 +54,7 @@ extern "C" __global__ void sw_warp(
     const unsigned char* __restrict__ qb, const long long* __restrict__ qo, const int* __restrict__ ql,
     const unsigned char* __restrict__ rb, const long long* __restrict__ ro, const int* __restrict__ rl,
     const int* __restrict__ order, const int npairs, int* __restrict__ counter,
+    const int* __restrict__ dg, const int* __restrict__ bw,
     int* __restrict__ bnd, const long long bstride,
     int* __restrict__ o_score, int* __restrict__ o_m, int* __restrict__ o_c,
     int* __restrict__ o_i, int* __restrict__ o_j)
@@ -74,7 +75,15 @@ extern "C" __global__ void sw_warp(
         const int Lr = rl[p];
         int best = 0, bm = 0, bc = 0, bi = 0x7fffffff, bj = 0x7fffffff;
         const int nstrip = (Lq + W - 1) / W;
+        const int band = bw[p], off = dg[p];
+        int prev_i1 = 0;
         for (int s = 0; s < nstrip; ++s) {{
+            /* rows of this strip: all, or the band around row = column + off */
+            int i0 = 1, i1 = Lr;
+            if (band > 0) {{
+                const int c0 = s * W + 1, c1 = min((s + 1) * W, Lq);
+                i0 = max(1, c0 + off - band); i1 = min(Lr, c1 + off + band);
+            }}
             const int jb = s * W + lane * K;          /* 0-based first column of this lane */
             int Hp[K], Hpm[K], Hpc[K], Fp[K], Fpm[K], Fpc[K];
             unsigned char qc[K];
@@ -86,16 +95,16 @@ extern "C" __global__ void sw_warp(
             }}
             int dH = 0, dHm = 0, dHc = 0;               /* H(i-1, jb-1) */
             int oH = 0, oHm = 0, oHc = 0, oE = NEG, oEm = 0, oEc = 0;
-            const int nsteps = Lr + 31;
+            const int nsteps = (i1 >= i0) ? (i1 - i0 + 1) + 31 : 0;
             for (int t = 0; t < nsteps; ++t) {{
-                const int i = t - lane + 1;             /* 1-based reference row */
+                const int i = i0 + t - lane;            /* 1-based reference row */
                 const int uH = __shfl_up_sync(FULL, oH, 1), uHm = __shfl_up_sync(FULL, oHm, 1),
                           uHc = __shfl_up_sync(FULL, oHc, 1), uE = __shfl_up_sync(FULL, oE, 1),
                           uEm = __shfl_up_sync(FULL, oEm, 1), uEc = __shfl_up_sync(FULL, oEc, 1);
-                if (i >= 1 && i <= Lr) {{
+                if (i >= i0 && i <= i1) {{
                     int inH, inHm, inHc, inE, inEm, inEc;
                     if (lane == 0) {{
-                        if (s == 0) {{ inH = 0; inHm = 0; inHc = 0; inE = NEG; inEm = 0; inEc = 0; }}
+                        if (s == 0 || i > prev_i1) {{ inH = 0; inHm = 0; inHc = 0; inE = NEG; inEm = 0; inEc = 0; }}
                         else {{
                             const int* b = B + (long long)i * 6;
                             inH = b[0]; inHm = b[1]; inHc = b[2]; inE = b[3]; inEm = b[4]; inEc = b[5];
@@ -137,6 +146,7 @@ extern "C" __global__ void sw_warp(
                     }}
                 }}
             }}
+            prev_i1 = i1;
             __syncwarp();
         }}
         #pragma unroll
@@ -209,13 +219,19 @@ def _pack(seqs):
 
 
 def score_pairs(queries, refs, scheme=None, *, K: int = 8, threads: int = 128,
-                max_warps: int | None = None, boundary_budget: float = 3e9):
+                max_warps: int | None = None, boundary_budget: float = 3e9,
+                diag=None, band=None):
     """Score 1:1 (query, reference) pairs with the warp kernel.
 
     queries, refs : equal-length sequences of str/bytes or uint8 code arrays (see encode_dna);
                     orient reads (revcomp_codes) before calling.
     scheme        : gpusw.Scheme (local, match/mismatch) or dict(match, mismatch, gap_open,
                     gap_extend); default minimap2-like 2 / -4 / -6 / -2.
+    diag, band    : optional banding. ``diag[p]`` is the reference row expected to align with
+                    query column 1 minus 1 (row = column + diag), e.g. from a minimap2 chain;
+                    ``band`` is an int or per-pair array of half-widths (0 = full matrix).
+                    Only rows within the band of each 32*K-column strip are computed, so the
+                    result is the best local alignment inside the band.
     Returns dict of numpy arrays: score, matches, columns (gap-compressed), identity
     (matches/columns, 0 where no alignment), end_ref, end_query (1-based end of the best cell).
     """
@@ -243,14 +259,21 @@ def score_pairs(queries, refs, scheme=None, *, K: int = 8, threads: int = 128,
     nwarps = int(max(wpb, min(nwarps, n, boundary_budget // per_warp)))
     nwarps -= nwarps % wpb or 0
     nwarps = max(nwarps, wpb)
-    d = {k: cp.asarray(v) for k, v in dict(qb=qb, qo=qo, ql=ql, rb=rb, ro=ro, rl=rl, order=order).items()}
+    dg = np.zeros(n, np.int32) if diag is None else np.asarray(diag, dtype=np.int32)
+    bwa = np.zeros(n, np.int32) if band is None else (np.full(n, int(band), np.int32)
+                                                        if np.isscalar(band) else np.asarray(band, np.int32))
+    if band is not None:
+        work = ql.astype(np.int64) * np.minimum(rl, 2 * bwa + 32 * K).astype(np.int64)
+        order = np.argsort(-work, kind="stable").astype(np.int32)
+    d = {k: cp.asarray(v) for k, v in dict(qb=qb, qo=qo, ql=ql, rb=rb, ro=ro, rl=rl, order=order,
+                                           dg=dg, bw=bwa).items()}
     counter = cp.zeros(1, dtype=cp.int32)
     bstride = (maxr + 1) * 6 if per_warp > 24 else 6
     bnd = cp.zeros(nwarps * bstride, dtype=cp.int32)
     res = {k: cp.zeros(n, dtype=cp.int32) for k in ("score", "matches", "columns", "end_ref", "end_query")}
     blocks = nwarps // wpb
     fn((blocks,), (threads,), (d["qb"], d["qo"], d["ql"], d["rb"], d["ro"], d["rl"], d["order"],
-                              np.int32(n), counter, bnd, np.int64(bstride), res["score"],
+                              np.int32(n), counter, d["dg"], d["bw"], bnd, np.int64(bstride), res["score"],
                               res["matches"], res["columns"], res["end_ref"], res["end_query"]))
     cp.cuda.Device().synchronize()
     out = {k: cp.asnumpy(v) for k, v in res.items()}
