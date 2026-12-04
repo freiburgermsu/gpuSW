@@ -202,6 +202,29 @@ def build_index(codes, contigs, out_dir, *, k=19, w=10, part_bp=400_000_000, chu
     return meta
 
 
+def load_npz(path):
+    """``dict(np.load(path))``, fast. np.load reads each npz member through zipfile in 256 KiB Python-level chunks: 11 MB/s on a
+    busy poplar, 119 s for a 1.36 GB index part that a plain read gets through in 0.2 s (2026-12-03). np.savez stores members
+    uncompressed, so each is a whole .npy file at a fixed offset, which np.lib.format.read_array reads with np.fromfile. The zip
+    CRC is not checked. Anything else (a compressed or non-.npy member, an unexpected header) falls back to np.load."""
+    import struct  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+
+    from numpy.lib import format as npformat  # noqa: PLC0415
+    out = {}
+    with zipfile.ZipFile(path) as z, open(path, "rb") as f:
+        for zi in z.infolist():
+            if zi.compress_type != zipfile.ZIP_STORED or not zi.filename.endswith(".npy"):
+                return dict(np.load(path))
+            f.seek(zi.header_offset)
+            h = struct.unpack("<IHHHHHIIIHH", f.read(30))  # local file header; [9], [10] = name and extra field lengths
+            if h[0] != 0x04034B50:
+                return dict(np.load(path))
+            f.seek(zi.header_offset + 30 + h[9] + h[10])
+            out[zi.filename[:-4]] = npformat.read_array(f, allow_pickle=False)
+    return out
+
+
 class SeedIndex:
     """Loaded index parts; each part is moved to the GPU when mapped (one at a time)."""
 
@@ -226,7 +249,7 @@ class SeedIndex:
     def _load_part(self, fname):
         path = os.path.join(self.dir, fname)
         if not self.lazy:
-            return dict(np.load(path))
+            return load_npz(path)
         d = path[:-4] + ".npy.d"                    # one-time extraction of the npz into mmap-able .npy files
         if not os.path.exists(os.path.join(d, "DONE")):
             os.makedirs(d, exist_ok=True)
@@ -240,9 +263,11 @@ class SeedIndex:
 
     def _pin(self, max_frac=0.3):
         """Move the parts' arrays into page-locked host memory (much faster host->device copies)
-        when the whole index fits in max_frac of host RAM."""
+        when the whole index fits in max_frac of host RAM. Each buffer is one cudaHostAlloc of exactly its size: cupyx.empty_pinned
+        draws from CuPy's pinned pool, which rounds every allocation up to a power of two, so a 65 GB index held 110 GB of pinned
+        host RAM (2026-12-03). Copies to the GPU from either run at ~57 GB/s on poplar's H100s (pageable memory: 8-11 GB/s)."""
         try:
-            import cupyx  # noqa: PLC0415
+            import cupy  # noqa: PLC0415
             tot = sum(v.nbytes for p in self.parts for v in p.values() if isinstance(v, np.ndarray))
             ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
             if tot > max_frac * ram:
@@ -250,7 +275,10 @@ class SeedIndex:
             for p in self.parts:
                 for key in ("codes", "hash", "pos", "strand", "start", "length"):
                     a = p[key]
-                    b = cupyx.empty_pinned(a.shape, dtype=a.dtype)
+                    if a.nbytes == 0:
+                        continue
+                    mem = cupy.cuda.PinnedMemoryPointer(cupy.cuda.PinnedMemory(a.nbytes), 0)
+                    b = np.ndarray(a.shape, dtype=a.dtype, buffer=mem)
                     b[...] = a
                     p[key] = b
             self.pinned = True
@@ -523,8 +551,8 @@ def map_reads_safe(index, codes, offs, lens, scheme=None, _depth=0, **kw):
     oom = False
     try:
         return map_batch(index, codes, offs, lens, scheme, **kw)
-    except cp.cuda.memory.OutOfMemoryError:
-        oom = True
+    except MemoryError:  # cp.cuda.memory.OutOfMemoryError subclasses MemoryError; thrust (argsort in cp.unique)
+        oom = True       # reports a full pool as a plain MemoryError: std::bad_alloc (2026-12-03 fix)
     if oom:
         index._dev.clear() if not index.keep else None
         cp.get_default_memory_pool().free_all_blocks()
